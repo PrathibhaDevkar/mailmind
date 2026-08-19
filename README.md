@@ -1,36 +1,56 @@
 # MailMind
 
-MailMind is a Gmail inbox assistant that runs entirely in the browser. It signs you into your Google account, pulls your Gmail messages read-only, and uses Groq (Llama 3.3 70B) to summarize, triage, and let you chat about your inbox.
+MailMind is a Gmail inbox assistant. It signs you into your Google account, pulls your Gmail messages read-only, and uses Groq (`openai/gpt-oss-20b`) to summarize, triage, and let you chat about your inbox.
+
+**Live demo: [https://email-agent-rouge.vercel.app](https://email-agent-rouge.vercel.app)**
 
 ## Features
 
 - **Google sign-in**: OAuth2 token flow requesting the `gmail.readonly` scope — nothing is ever written back to your inbox.
-- **Inbox actions**: Summarize Inbox, Unread Emails, Important/Starred, and Action Needed, each fetched live from the Gmail API and summarized by Gemini.
+- **Inbox actions**: Summarize Inbox, Unread Emails, Important/Starred, and Action Needed, each fetched live from the Gmail API and summarized by Groq.
 - **Chat tab**: ask free-form questions about your recent emails.
+- **Local caching**: each inbox action's result is cached in your browser for 10 minutes, so re-opening a tab or re-clicking the same action doesn't re-spend API calls. A "Refresh" link forces a live re-fetch.
+- **Newsletter detection**: emails carrying a `List-Unsubscribe` header get a badge and a one-click unsubscribe link, pulled straight from Gmail metadata (never sent to the model).
+
+## Architecture
+
+The Groq API is called through a serverless function (`api/groq.js`), not directly from the browser — the Groq key lives only in a server-side environment variable and is never bundled into the client. The proxy also hardcodes the model and caps output tokens, so it can't be abused to run arbitrary/expensive requests even though the endpoint itself is unauthenticated.
+
+Google's OAuth client ID *is* visible in the browser bundle — that's expected and safe, client IDs are meant to be public. Each visitor signs into their own Google account; no Gmail data is shared between users.
 
 ## Setup
 
-1. Create a Google Cloud OAuth 2.0 **Client ID** (Web application) with the Gmail API's `gmail.readonly` scope enabled, and add `http://localhost:3000` as an authorized JavaScript origin.
+1. Create a Google Cloud OAuth 2.0 **Client ID** (Web application) with the Gmail API's `gmail.readonly` scope enabled, and add `http://localhost:3000` as an authorized JavaScript origin (add your deployed domain too, once you have one).
 2. Get a free [Groq API key](https://console.groq.com/keys).
 3. Create a `.env` file in the project root:
 
    ```
    REACT_APP_GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
-   REACT_APP_GROQ_API_KEY=your-groq-api-key
+   GROQ_API_KEY=your-groq-api-key
    ```
 
-4. Install dependencies and run:
+   Note `GROQ_API_KEY` has **no** `REACT_APP_` prefix — that's what keeps it out of the client bundle.
+
+4. Install dependencies:
 
    ```bash
    npm install
-   npm start
    ```
 
-5. Open [http://localhost:3000](http://localhost:3000) and click "Connect Google Account".
+5. Run it. Because the Groq calls go through a serverless function, plain `npm start` (Create React App's dev server) **cannot** serve `/api/groq` — use the [Vercel CLI](https://vercel.com/docs/cli) instead, which runs the static app and the API function together:
 
-## Security note
+   ```bash
+   npm install -g vercel
+   vercel dev
+   ```
 
-Both keys above are compiled directly into the browser bundle (standard for a Create React App `REACT_APP_*` variable) — that's fine for running locally for personal use, but if you ever deploy this publicly, anyone can extract the Groq key and your OAuth client ID from the built JS. For a public deployment, proxy Groq calls through a small backend instead of calling the API directly from the client.
+6. Open the printed local URL and click "Connect Google Account".
+
+## Deployment
+
+Deployed on [Vercel](https://vercel.com) (free tier): `vercel link`, then `vercel env add GROQ_API_KEY` / `vercel env add REACT_APP_GOOGLE_CLIENT_ID` for both Production and Preview, then `vercel --prod`. Remember to add the deployed domain to the OAuth client's Authorized JavaScript origins afterward.
+
+Since the `gmail.readonly` scope is sensitive, an unverified OAuth app can only be used by accounts added as test users in the Google Cloud OAuth consent screen — anyone else will be blocked or see an "unverified app" warning until the app goes through Google's verification process.
 
 ---
 

@@ -1,11 +1,22 @@
 import { useState, useEffect, useRef } from "react";
-import Groq from "groq-sdk";
 
-const groq = new Groq({
-  apiKey: process.env.REACT_APP_GROQ_API_KEY || "",
-  dangerouslyAllowBrowser: true,
-});
-const MODEL = "openai/gpt-oss-20b";
+// The Groq key now lives server-side only (api/groq.js) — the browser
+// never sees it. This calls our own serverless proxy instead of Groq
+// directly, keeping the same request/response shape groq-sdk used.
+async function callGroq(messages, maxCompletionTokens) {
+  const res = await fetch("/api/groq", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ messages, max_completion_tokens: maxCompletionTokens }),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    const err = new Error(data?.error || `Request failed (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
 
 const ACTIONS = [
   { id: "summarize", label: "Summarize Inbox", icon: "◈", query: "in:inbox", maxResults: 10, prompt: "Here is a JSON array of my recent emails. For each email, provide the exact id, sender name, subject, date, snippet, and a 1-sentence summary of the body. Return as JSON array with fields: id, from, subject, date, snippet, summary." },
@@ -24,6 +35,48 @@ function parseRetryAfterMs(errorMessage) {
 
 function isRateLimitError(e) {
   return e?.status === 429 || /rate_limit_exceeded|429/i.test(String(e?.message || ""));
+}
+
+// Cache each action's result client-side so re-opening a tab or re-clicking
+// the same action doesn't re-spend Groq tokens on an unchanged inbox.
+const CACHE_TTL_MS = 10 * 60 * 1000;
+const CACHE_PREFIX = "mailmind_cache_";
+
+function getCachedResult(actionId) {
+  try {
+    const raw = localStorage.getItem(CACHE_PREFIX + actionId);
+    if (!raw) return null;
+    const { timestamp, emails } = JSON.parse(raw);
+    if (Date.now() - timestamp > CACHE_TTL_MS) return null;
+    return { emails, timestamp };
+  } catch {
+    return null;
+  }
+}
+
+function setCachedResult(actionId, emails) {
+  try {
+    localStorage.setItem(CACHE_PREFIX + actionId, JSON.stringify({ timestamp: Date.now(), emails }));
+  } catch {
+    // localStorage unavailable/full — caching is a nice-to-have, fail silently
+  }
+}
+
+function formatRelativeTime(timestamp) {
+  const mins = Math.floor((Date.now() - timestamp) / 60000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins}m ago`;
+  return `${Math.floor(mins / 60)}h ago`;
+}
+
+// Gmail's List-Unsubscribe header looks like: <https://...>, <mailto:...>
+// Prefer the one-click https link when present, else fall back to mailto.
+function extractUnsubscribeUrl(headerValue) {
+  if (!headerValue) return null;
+  const httpMatch = headerValue.match(/<(https?:[^>]+)>/i);
+  if (httpMatch) return httpMatch[1];
+  const mailtoMatch = headerValue.match(/<(mailto:[^>]+)>/i);
+  return mailtoMatch ? mailtoMatch[1] : null;
 }
 
 // Models occasionally emit raw, unescaped control characters (literal
@@ -108,10 +161,22 @@ function EmailCard({ email, index }) {
         </div>
         {email.priority === "high" && <span className="badge high">HIGH</span>}
         {email.action_required && <span className="badge action">ACTION</span>}
+        {email.unsubscribe && <span className="badge newsletter">NEWSLETTER</span>}
       </div>
       <div className="summary">{email.summary || email.snippet}</div>
       {expanded && email.action_required && (
         <div className="action-pill">⚡ {email.action_required}</div>
+      )}
+      {expanded && email.unsubscribe && (
+        <a
+          className="unsub-link"
+          href={email.unsubscribe}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(e) => e.stopPropagation()}
+        >
+          Unsubscribe ↗
+        </a>
       )}
     </div>
   );
@@ -139,6 +204,7 @@ export default function EmailAgent() {
   const [chatLoading, setChatLoading] = useState(false);
   const [cooldownUntil, setCooldownUntil] = useState(0);
   const [cooldownSecs, setCooldownSecs] = useState(0);
+  const [cacheInfo, setCacheInfo] = useState(null);
   const chatEndRef = useRef(null);
 
   useEffect(() => {
@@ -190,24 +256,25 @@ export default function EmailAgent() {
 
     const emailPromises = data.messages.map(async (msg) => {
       try {
-        const msgRes = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${msg.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`, {
+        const msgRes = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${msg.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=List-Unsubscribe`, {
           headers: { Authorization: `Bearer ${googleToken}` }
         });
         if (!msgRes.ok) return null;
-        
+
         const msgData = await msgRes.json();
         const headers = msgData.payload?.headers || [];
         const getHeader = (name) => {
           const found = headers.find(h => h.name.toLowerCase() === name.toLowerCase());
           return found ? found.value : "";
         };
-        
+
         return {
           id: msgData.id,
           from: getHeader("from"),
           subject: getHeader("subject"),
           date: getHeader("date"),
-          snippet: (msgData.snippet || "").slice(0, 160)
+          snippet: (msgData.snippet || "").slice(0, 160),
+          unsubscribe: extractUnsubscribeUrl(getHeader("list-unsubscribe")),
         };
       } catch (err) {
         return null;
@@ -222,12 +289,23 @@ export default function EmailAgent() {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [chatMessages, chatLoading]);
 
-  async function runAction(action) {
+  async function runAction(action, forceRefresh = false) {
     if (Date.now() < cooldownUntil) return;
-    setLoading(true);
     setError(null);
-    setEmails([]);
     setLoadedAction(action.id);
+
+    if (!forceRefresh) {
+      const cached = getCachedResult(action.id);
+      if (cached) {
+        setEmails(cached.emails);
+        setCacheInfo({ actionId: action.id, timestamp: cached.timestamp });
+        return;
+      }
+    }
+
+    setLoading(true);
+    setEmails([]);
+    setCacheInfo(null);
     try {
       if (!googleToken) {
         throw new Error("Please connect to Google first.");
@@ -239,21 +317,32 @@ export default function EmailAgent() {
         return;
       }
 
-      const userContent = `${action.prompt}\n\nRAW EMAILS JSON:\n${JSON.stringify(rawEmails)}`;
+      // Unsubscribe links come straight from Gmail headers, not the model —
+      // no need to spend tokens sending them to Groq, just merge back after.
+      const unsubscribeById = Object.fromEntries(rawEmails.map(e => [e.id, e.unsubscribe]));
+      const emailsForModel = rawEmails.map(({ unsubscribe, ...rest }) => rest);
+      const userContent = `${action.prompt}\n\nRAW EMAILS JSON:\n${JSON.stringify(emailsForModel)}`;
 
-      const completion = await groq.chat.completions.create({
-        model: MODEL,
-        messages: [
+      const completion = await callGroq(
+        [
           {
             role: "system",
             content: `You are an email assistant that analyzes arrays of email data. \nIMPORTANT: Always respond with ONLY a valid JSON array matching the prompt schema. No markdown, no backticks, no explanation. Just the raw JSON array.\nIf you encounter an error, return: []`,
           },
           { role: "user", content: userContent },
         ],
-        max_completion_tokens: 1500,
-      });
+        1500,
+      );
       const allText = completion.choices[0]?.message?.content || "";
-      setEmails(parseEmailArray(allText));
+      const parsed = parseEmailArray(allText).map(e => ({
+        ...e,
+        unsubscribe: unsubscribeById[e.id] || null,
+      }));
+      setEmails(parsed);
+      if (parsed.length > 0) {
+        setCachedResult(action.id, parsed);
+        setCacheInfo({ actionId: action.id, timestamp: Date.now() });
+      }
     } catch (e) {
       if (isRateLimitError(e)) {
         const waitMs = parseRetryAfterMs(e.message) ?? 30000;
@@ -286,21 +375,21 @@ export default function EmailAgent() {
         // optionally fetch 5 latest emails for context behind the scenes
         try {
           const recentEmails = await fetchRealEmails("in:inbox", 5);
-          chatContext = `Context (Latest 5 Emails):\n${JSON.stringify(recentEmails)}\n\nUser Message:\n${text}`;
+          const recentForModel = recentEmails.map(({ unsubscribe, ...rest }) => rest);
+          chatContext = `Context (Latest 5 Emails):\n${JSON.stringify(recentForModel)}\n\nUser Message:\n${text}`;
         } catch (err) {
           // ignore error, just send standard text
         }
       }
 
-      const completion = await groq.chat.completions.create({
-        model: MODEL,
-        messages: [
+      const completion = await callGroq(
+        [
           { role: "system", content: CHAT_SYSTEM },
           ...history,
           { role: "user", content: chatContext },
         ],
-        max_completion_tokens: 1024,
-      });
+        1024,
+      );
       const reply = completion.choices[0]?.message?.content || "";
       
       setChatMessages(prev => [...prev, { role: "assistant", text: reply }]);
@@ -566,6 +655,7 @@ export default function EmailAgent() {
 
         .badge.high { background: #2a1a1a; color: #c07070; }
         .badge.action { background: #1a1e2a; color: #7090c0; }
+        .badge.newsletter { background: #241a2a; color: #b090e0; }
 
         .action-pill {
           margin-top: 10px;
@@ -576,6 +666,37 @@ export default function EmailAgent() {
           font-size: 11px;
           color: #7090c0;
         }
+
+        .unsub-link {
+          display: inline-block;
+          margin-top: 10px;
+          font-size: 11px;
+          color: #b090e0;
+          text-decoration: none;
+          border-bottom: 1px dotted #b090e0;
+        }
+
+        .unsub-link:hover { color: #d0b0ff; }
+
+        .cache-note {
+          font-size: 10px;
+          color: #3a3a4a;
+          text-transform: none;
+          letter-spacing: 0;
+        }
+
+        .refresh-link {
+          background: none;
+          border: none;
+          color: #5a9a7a;
+          font-family: 'DM Mono', monospace;
+          font-size: 10px;
+          cursor: pointer;
+          padding: 0;
+          text-decoration: underline;
+        }
+
+        .refresh-link:disabled { color: #3a3a4a; cursor: not-allowed; }
 
         .error-msg {
           padding: 16px;
@@ -809,7 +930,22 @@ export default function EmailAgent() {
               )}
               {!loading && emails.length > 0 && (
                 <>
-                  <div className="email-count">↳ {emails.length} emails found</div>
+                  <div className="email-count">
+                    ↳ {emails.length} emails found
+                    {cacheInfo?.actionId === loadedAction && (
+                      <span className="cache-note">
+                        {" "}· cached {formatRelativeTime(cacheInfo.timestamp)}
+                        {" "}
+                        <button
+                          className="refresh-link"
+                          onClick={() => runAction(ACTIONS.find(a => a.id === loadedAction), true)}
+                          disabled={loading || cooldownSecs > 0}
+                        >
+                          Refresh
+                        </button>
+                      </span>
+                    )}
+                  </div>
                   {emails.map((email, i) => (
                     <EmailCard key={email.id || i} email={email} index={i} />
                   ))}
