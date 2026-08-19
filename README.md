@@ -1,4 +1,38 @@
-# Getting Started with Create React App
+# MailMind
+
+MailMind is a Gmail inbox assistant that runs entirely in the browser. It signs you into your Google account, pulls your Gmail messages read-only, and uses Groq (Llama 3.3 70B) to summarize, triage, and let you chat about your inbox.
+
+## Features
+
+- **Google sign-in**: OAuth2 token flow requesting the `gmail.readonly` scope — nothing is ever written back to your inbox.
+- **Inbox actions**: Summarize Inbox, Unread Emails, Important/Starred, and Action Needed, each fetched live from the Gmail API and summarized by Gemini.
+- **Chat tab**: ask free-form questions about your recent emails.
+
+## Setup
+
+1. Create a Google Cloud OAuth 2.0 **Client ID** (Web application) with the Gmail API's `gmail.readonly` scope enabled, and add `http://localhost:3000` as an authorized JavaScript origin.
+2. Get a free [Groq API key](https://console.groq.com/keys).
+3. Create a `.env` file in the project root:
+
+   ```
+   REACT_APP_GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
+   REACT_APP_GROQ_API_KEY=your-groq-api-key
+   ```
+
+4. Install dependencies and run:
+
+   ```bash
+   npm install
+   npm start
+   ```
+
+5. Open [http://localhost:3000](http://localhost:3000) and click "Connect Google Account".
+
+## Security note
+
+Both keys above are compiled directly into the browser bundle (standard for a Create React App `REACT_APP_*` variable) — that's fine for running locally for personal use, but if you ever deploy this publicly, anyone can extract the Groq key and your OAuth client ID from the built JS. For a public deployment, proxy Groq calls through a small backend instead of calling the API directly from the client.
+
+---
 
 This project was bootstrapped with [Create React App](https://github.com/facebook/create-react-app).
 
